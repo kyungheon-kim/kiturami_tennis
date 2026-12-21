@@ -1,0 +1,17 @@
+{
+  "name": "ktc-camera-server",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "dev": "wrangler dev --var FAKE_YOUTUBE:1",
+    "deploy": "wrangler deploy",
+    "test": "node test/club.test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^3.114.0"
+  },
+  "type": "module",
+  "dependencies": {
+    "qrcode-generator": "^1.4.4"
+  }
+}

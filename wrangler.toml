@@ -1,0 +1,33 @@
+name = "kiturami"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+
+# One Durable Object holds the live connections (controller + court phones), the club data
+# and the club YouTube channel's saved permission.
+[[durable_objects.bindings]]
+name = "CLUB"
+class_name = "Club"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Club"]
+
+# The camera page is bundled as text.
+[[rules]]
+type = "Text"
+globs = ["**/*.html"]
+fallthrough = false
+
+[vars]
+# Club website that holds the official results and ELO.
+SITE_URL = "https://snt.o-r.kr"
+# "public" = anyone can find and watch. "unlisted" = only people with the link. "private" = only the channel.
+DEFAULT_PRIVACY = "public"
+# For local testing only: "1" fakes YouTube so nothing is really uploaded.
+FAKE_YOUTUBE = "0"
+
+# Secrets (set with `npx wrangler secret put NAME`, never written here):
+#   CLUB_KEY              - in the QR links; lets members' phones connect
+#   ADMIN_KEY             - for the one-time YouTube connection page
+#   GOOGLE_CLIENT_ID      - from Google Cloud (OAuth client, type "Web application")
+#   GOOGLE_CLIENT_SECRET  - same
