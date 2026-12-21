@@ -1,0 +1,706 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>Kiturami 코트 카메라</title>
+<style>
+  :root { --court: #2e7d32; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; overflow: hidden;
+    font-family: -apple-system, "Apple SD Gothic Neo", "Noto Sans KR", "Malgun Gothic", sans-serif; }
+  button { font: inherit; color: inherit; border: 0; cursor: pointer; }
+  #app { position: fixed; inset: 0; display: flex; flex-direction: column; }
+  #bar { display: flex; align-items: center; gap: 10px; padding: 6px 12px; padding-top: max(6px, env(safe-area-inset-top));
+    padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); background: var(--court); }
+  #court { font-weight: 900; font-size: 18px; }
+  #conn { margin-left: auto; font-size: 13px; background: rgba(0,0,0,.25); padding: 3px 10px; border-radius: 12px; }
+  #stage { position: relative; flex: 1; min-height: 0; background: #111; }
+  #view { width: 100%; height: 100%; object-fit: contain; display: block; }
+  #overlay { position: absolute; left: 10px; bottom: 10px; max-width: min(560px, calc(100% - 20px)); background: rgba(0,0,0,.6);
+    border-radius: 12px; padding: 8px 12px; }
+  #state { font-size: 18px; font-weight: 800; }
+  #detail { font-size: 13px; opacity: .9; margin-top: 2px; }
+  #title { font-size: 13px; margin-top: 4px; color: #ffe082; }
+  #tools { position: absolute; right: 10px; bottom: 10px; display: flex; gap: 8px; }
+  #tools button { background: rgba(0,0,0,.6); border: 1.5px solid rgba(255,255,255,.5); border-radius: 22px; padding: 8px 14px; font-size: 15px; font-weight: 700; }
+  #tools button.on { background: #fff; color: #000; }
+  #quit { border-color: rgba(255,120,120,.8) !important; color: #ffb3b3; }
+  #start { position: absolute; inset: 0; margin: auto; width: 260px; height: 72px; border-radius: 36px;
+    background: var(--court); font-size: 22px; font-weight: 800; }
+  .cover { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+    background: rgba(0,0,0,.82); text-align: center; padding: 24px; font-size: 18px; line-height: 1.5; }
+  .cover b { font-size: 24px; }
+  .cover button { background: #fff; color: #000; border-radius: 24px; padding: 10px 20px; font-weight: 800; }
+  .rot { font-size: 64px; animation: spin 2s ease-in-out infinite; }
+  @keyframes spin { 0%, 30% { transform: rotate(0); } 60%, 100% { transform: rotate(-90deg); } }
+  .rec #state::before { content: "● "; color: #ff5252; }
+  .err #state { color: #ff8a80; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="bar"><span id="court">코트 카메라</span><span id="conn">연결 전</span></div>
+  <div id="stage">
+    <canvas id="view" width="1280" height="720"></canvas>
+    <div id="overlay"><div id="state">카메라를 켜 주세요</div><div id="detail">폰을 가로로 거치하고 충전기를 연결하세요. 녹화 중에는 화면을 끄거나 다른 앱으로 바꾸지 마세요.</div><div id="title"></div></div>
+    <div id="tools" class="hidden">
+      <button id="wide" class="hidden">0.5x</button>
+      <button id="lens">렌즈 바꾸기</button>
+      <button id="quit">연결 해제</button>
+    </div>
+    <button id="start">카메라 켜기</button>
+    <div id="rotate" class="cover hidden"><div class="rot">📱</div><b>폰을 가로로 돌려 주세요</b>
+      <div>영상은 항상 가로로 저장됩니다. 세로로 두면 화면 가운데에 좁게 찍힙니다.<br>화면 자동 회전(회전 잠금 해제)을 켜 주세요.</div>
+      <button id="fs">전체 화면 · 가로 고정</button></div>
+    <div id="yield" class="cover hidden"><b>이 화면은 멈췄습니다</b><div id="yieldMsg"></div>
+      <button id="again">다시 카메라로 연결</button></div>
+    <div id="askQuit" class="cover hidden"><b>카메라 연결을 해제할까요?</b><div id="askQuitMsg"></div>
+      <div style="display:flex;gap:10px"><button id="quitNo">취소</button><button id="quitYes" style="background:#ff5252;color:#fff">연결 해제</button></div></div>
+  </div>
+</div>
+
+<script>
+"use strict";
+const qs = new URLSearchParams(location.search);
+const COURT = qs.get("court");
+const KEY = qs.get("k") || "";
+const COURTS = { purple: ["보라 코트", "#5E35B1"], blue: ["파랑 코트", "#1565C0"] };
+const CHUNK = (Number(qs.get("chunkkb")) > 0 ? Number(qs.get("chunkkb")) * 1024 : 8 * 1024 * 1024);  // upload piece size (multiple of 256 KiB; chunkkb is for testing)
+const MAX_BUFFER = 400 * 1024 * 1024;    // stop if this much video is waiting to upload
+const W = 1280, H = 720;                 // every recording is 1280x720 landscape
+
+const $ = (id) => document.getElementById(id);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
+};
+
+let ws = null, pingTimer = null, yielded = false;
+let mime = "", recorder = null, wakeLock = null;
+let job = null;          // the current match recording
+let lastDone = null;     // last finished job (for status after reconnect)
+
+// camera pipeline: camera -> <video> -> 1280x720 canvas -> recorder (audio through Web Audio)
+const canvas = $("view");
+const ctx = canvas.getContext("2d");
+const video = document.createElement("video");
+video.muted = true; video.playsInline = true; video.setAttribute("playsinline", ""); video.autoplay = true;
+let cam = null;              // MediaStream from the camera
+let recStream = null;        // canvas video + mixed audio; never changes while the page is open
+let audioCtx = null, audioDest = null, micNode = null;
+let lenses = [];             // back cameras on this phone
+let deviceId = store.get("ktc-lens") || "";
+let wide = store.get("ktc-wide") !== "0";   // use 0.5x when the lens supports it
+let zoomMin = null;
+let lastFrameAt = 0, lastVideoTime = -1, portraitSrc = false, recovering = false, darkCount = 0;
+let previewUntil = 0;
+
+const TAB = Math.random().toString(36).slice(2);
+const chan = "BroadcastChannel" in window ? new BroadcastChannel("ktc-camera") : null;
+
+if (COURTS[COURT]) {
+  $("court").textContent = COURTS[COURT][0] + " 카메라";
+  document.documentElement.style.setProperty("--court", COURTS[COURT][1]);
+} else {
+  $("state").textContent = "링크가 올바르지 않습니다";
+  $("start").classList.add("hidden");
+}
+ctx.fillStyle = "#111"; ctx.fillRect(0, 0, W, H);
+
+function deviceName() {
+  const ua = navigator.userAgent;
+  if (/iPhone/.test(ua)) return "iPhone";
+  if (/iPad/.test(ua)) return "iPad";
+  const m = ua.match(/Android[^;]*;\s*([^;)]+)/);
+  return m && m[1] && m[1] !== "K" ? m[1].trim().slice(0, 30) : "Android";
+}
+
+function pickMime() {
+  if (!window.MediaRecorder) return null;
+  const options = [
+    "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+    "video/mp4",
+    "video/webm;codecs=vp8,opus",
+    "video/webm;codecs=vp9,opus",
+    "video/webm",
+  ];
+  for (const m of options) if (MediaRecorder.isTypeSupported(m)) return m;
+  return "";
+}
+
+function mb(bytes) { return (bytes / 1048576).toFixed(0) + "MB"; }
+
+// ---------------------------------------------------------------- screen & status
+
+function stateOf(j) {
+  if (!j) return cam ? "ready" : "off";
+  if (j.cancelled) return "ready";
+  if (j.videoId) return "done";
+  if (j.recording) return "recording";
+  return "uploading";
+}
+
+function portrait() { return portraitSrc || window.innerHeight > window.innerWidth; }
+
+function render() {
+  const app = $("app");
+  const st = stateOf(job || lastDone);
+  app.classList.toggle("rec", st === "recording");
+  const j = job || lastDone;
+  app.classList.toggle("err", !!(j && j.error));
+  const label = {
+    off: "카메라를 켜 주세요",
+    ready: "준비됨 — 진행 폰에서 경기를 시작하면 녹화합니다",
+    recording: "녹화 중",
+    uploading: "업로드 마무리 중…",
+    done: "업로드 완료 — 다음 경기를 기다리는 중",
+  }[st];
+  $("state").textContent = recovering ? "카메라 다시 연결 중…" : label;
+  let d = "";
+  if (j && st === "recording") {
+    const secs = Math.floor((Date.now() - j.startedAt) / 1000);
+    d = `${Math.floor(secs / 60)}분 ${secs % 60}초 · 올라간 영상 ${mb(j.sent)}`;
+    if (j.buffered > CHUNK * 2) d += ` · 대기 ${mb(j.buffered)}`;
+  } else if (j && st === "uploading") {
+    d = `${mb(j.sent)} / ${mb(j.sent + j.buffered)}`;
+  } else if (cam) {
+    d = "폰을 가로로 거치하고 충전기를 연결하세요. 화면을 끄거나 다른 앱으로 바꾸지 마세요.";
+  }
+  if (j && j.error) d += (d ? " · " : "") + j.error;
+  $("detail").textContent = d;
+  $("title").textContent = j && st !== "ready" ? j.title : "";
+  $("rotate").classList.toggle("hidden", !cam || yielded || !portrait());
+}
+
+function report() {
+  render();
+  const j = job || lastDone;
+  send({
+    type: "status",
+    state: stateOf(j),
+    key: j ? j.key : "",
+    bytes: j ? j.sent : 0,
+    seconds: j ? Math.floor(((j.endedAt || Date.now()) - j.startedAt) / 1000) : 0,
+    videoId: j ? j.videoId : null,
+    error: j ? j.error : (recovering ? "카메라 다시 연결 중" : null),
+    portrait: !!cam && portrait(),
+  });
+}
+
+setInterval(() => { if (job && job.recording) report(); }, 5000);
+window.addEventListener("resize", () => { render(); report(); });
+
+// ---------------------------------------------------------------- camera
+
+function stopCam() {
+  if (cam) for (const t of cam.getTracks()) { t.onended = null; try { t.stop(); } catch (e) {} }
+  cam = null;
+  try { video.srcObject = null; } catch (e) {}
+  if (micNode) { try { micNode.disconnect(); } catch (e) {} micNode = null; }
+}
+
+async function getMedia(id) {
+  const v = { width: { ideal: W }, height: { ideal: H }, frameRate: { ideal: 30, max: 30 } };
+  if (id) v.deviceId = { exact: id }; else v.facingMode = { ideal: "environment" };
+  const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: true };
+  let last = null;
+  for (let i = 0; i < 5; i++) {
+    try {
+      return await navigator.mediaDevices.getUserMedia({ video: v, audio });
+    } catch (e) {
+      last = e;
+      if (e.name === "NotAllowedError" || e.name === "SecurityError") throw e;
+      if (e.name === "OverconstrainedError" && v.deviceId) { delete v.deviceId; v.facingMode = { ideal: "environment" }; continue; }
+      if (i === 2) {
+        try { return await navigator.mediaDevices.getUserMedia({ video: v, audio: false }); } catch (e2) { last = e2; }
+      }
+      // Camera busy (another tab or app): ask other tabs of this page to let go, then retry.
+      if (chan) chan.postMessage({ type: "claim", tab: TAB });
+      await sleep(700 * (i + 1));
+    }
+  }
+  throw last;
+}
+
+async function openCamera(id) {
+  stopCam();
+  const s = await getMedia(id);
+  if (yielded) { for (const t of s.getTracks()) t.stop(); return; }
+  cam = s;
+  const vt = s.getVideoTracks()[0];
+  vt.onended = () => recover();
+  video.srcObject = s;
+  try { await video.play(); } catch (e) {}
+  const at = s.getAudioTracks()[0];
+  if (at && audioCtx) {
+    micNode = audioCtx.createMediaStreamSource(new MediaStream([at]));
+    micNode.connect(audioDest);
+  }
+  const set = vt.getSettings ? vt.getSettings() : {};
+  if (set.deviceId) deviceId = set.deviceId;
+  await applyZoom();
+  lastFrameAt = performance.now();
+  darkCount = 0;
+  updateTools();
+}
+
+async function applyZoom() {
+  zoomMin = null;
+  const vt = cam && cam.getVideoTracks()[0];
+  if (!vt || !vt.getCapabilities) return;
+  const caps = vt.getCapabilities();
+  if (!caps.zoom || !(caps.zoom.min < 1)) return;
+  zoomMin = caps.zoom.min;
+  try { await vt.applyConstraints({ advanced: [{ zoom: wide ? caps.zoom.min : Math.max(1, caps.zoom.min) }] }); } catch (e) {}
+}
+
+async function listLenses() {
+  try {
+    const all = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");
+    const back = all.filter((d) => !/front|user|전면|facetime|selfie/i.test(d.label));
+    lenses = back.length ? back : all;
+  } catch (e) { lenses = []; }
+}
+
+function lensName(d) {
+  const l = (d && d.label) || "";
+  if (/ultra|초광각|0\.5/i.test(l)) return "초광각";
+  if (/tele|망원/i.test(l)) return "망원";
+  return "";
+}
+
+function updateTools() {
+  $("tools").classList.toggle("hidden", !cam);
+  const i = Math.max(0, lenses.findIndex((d) => d.deviceId === deviceId));
+  $("lens").classList.toggle("hidden", lenses.length < 2);
+  const n = lensName(lenses[i]);
+  $("lens").textContent = `렌즈 ${i + 1}/${lenses.length}${n ? " · " + n : ""}`;
+  $("wide").classList.toggle("hidden", zoomMin == null);
+  $("wide").textContent = wide ? `${zoomMin ?? 0.5}x 넓게` : "1x";
+  $("wide").classList.toggle("on", wide);
+}
+
+async function startCamera() {
+  $("start").disabled = true;
+  $("state").textContent = "카메라 여는 중…";
+  mime = pickMime();
+  if (mime === null || !HTMLCanvasElement.prototype.captureStream) {
+    $("state").textContent = "이 브라우저는 녹화를 지원하지 않습니다";
+    $("detail").textContent = "안드로이드는 Chrome 또는 삼성 인터넷, 아이폰은 iOS 15 이상의 Safari를 사용해 주세요.";
+    return;
+  }
+  // Must happen inside the tap: audio mixer, full screen + landscape lock (Android).
+  try {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    audioDest = audioCtx.createMediaStreamDestination();
+    audioCtx.resume();
+  } catch (e) { audioCtx = null; }
+  lockLandscape();
+  if (chan) chan.postMessage({ type: "claim", tab: TAB });
+  try {
+    await openCamera(deviceId);
+  } catch (e) {
+    $("start").disabled = false;
+    $("state").textContent = "카메라를 쓸 수 없습니다";
+    $("detail").textContent = (e.name === "NotAllowedError")
+      ? "브라우저 설정에서 카메라·마이크 권한을 허용한 뒤 다시 눌러 주세요."
+      : "다른 앱이나 다른 탭에서 카메라를 쓰고 있을 수 있습니다. 그 앱/탭을 닫고 다시 눌러 주세요. (" + e.name + ")";
+    return;
+  }
+  await listLenses();
+  // First time on this phone: prefer an ultra-wide lens if the browser names one.
+  if (!store.get("ktc-lens")) {
+    const uw = lenses.find((d) => lensName(d) === "초광각");
+    if (uw && uw.deviceId !== deviceId) { try { await openCamera(uw.deviceId); } catch (e) {} }
+  }
+  updateTools();
+  recStream = canvas.captureStream(30);
+  if (audioDest) for (const t of audioDest.stream.getAudioTracks()) recStream.addTrack(t);
+  $("start").classList.add("hidden");
+  requestAnimationFrame(draw);
+  await keepAwake();
+  connect();
+  render();
+}
+
+// Draw the camera into the fixed 1280x720 frame (whole picture, never cropped).
+function draw() {
+  if (cam && video.readyState >= 2 && video.videoWidth && video.currentTime !== lastVideoTime) {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    lastVideoTime = video.currentTime;
+    lastFrameAt = performance.now();
+    const s = Math.min(W / vw, H / vh);
+    const w = vw * s, h = vh * s;
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(video, (W - w) / 2, (H - h) / 2, w, h);
+    const p = vh > vw;
+    if (p !== portraitSrc) { portraitSrc = p; report(); }
+  }
+  requestAnimationFrame(draw);
+}
+
+// Watchdog: a camera that stopped, froze or went black is reopened. The recording keeps going.
+const probe = document.createElement("canvas");
+probe.width = 32; probe.height = 18;
+const pctx = probe.getContext("2d", { willReadFrequently: true });
+setInterval(() => {
+  if (!cam || yielded || recovering || document.visibilityState !== "visible") return;
+  const vt = cam.getVideoTracks()[0];
+  if (!vt || vt.readyState === "ended") { recover(); return; }
+  if (performance.now() - lastFrameAt > 5000) { recover(); return; }
+  pctx.drawImage(canvas, 0, 0, 32, 18);
+  const d = pctx.getImageData(0, 0, 32, 18).data;
+  let sum = 0;
+  for (let i = 0; i < d.length; i += 4) sum += d[i] + d[i + 1] + d[i + 2];
+  darkCount = sum / (d.length / 4) / 3 < 3 ? darkCount + 1 : 0;
+  if (darkCount >= 3) recover();
+}, 2000);
+
+async function recover() {
+  if (recovering || yielded) return;
+  recovering = true;
+  report();
+  for (let i = 0; i < 6 && !yielded; i++) {
+    try { await openCamera(deviceId); break; } catch (e) { await sleep(1500); }
+  }
+  recovering = false;
+  report();
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !cam) return;
+  keepAwake();
+  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+  const vt = cam.getVideoTracks()[0];
+  if (!vt || vt.readyState === "ended" || vt.muted) recover();
+});
+
+async function keepAwake() {
+  try { if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
+}
+
+async function lockLandscape() {
+  try {
+    if (!document.fullscreenElement && document.documentElement.requestFullscreen) await document.documentElement.requestFullscreen();
+  } catch (e) {}
+  try { if (screen.orientation && screen.orientation.lock) await screen.orientation.lock("landscape"); } catch (e) {}
+  render();
+}
+
+window.addEventListener("beforeunload", (e) => {
+  if (job && (job.recording || job.buffered > 0)) { e.preventDefault(); e.returnValue = ""; }
+});
+
+// Only one camera page per phone: a newer tab takes the camera, the older one lets go.
+if (chan) chan.onmessage = (ev) => {
+  const m = ev.data || {};
+  if (m.type === "claim" && m.tab !== TAB && cam) yieldTo("이 폰의 다른 탭(또는 새로 연 QR 페이지)이 카메라를 넘겨받았습니다. 이 탭은 닫아도 됩니다.");
+};
+
+function yieldTo(msg) {
+  if (yielded) return;
+  yielded = true;
+  // Keep what was filmed: finish this part as its own video (the new camera starts a new one).
+  if (job && job.recording) stopJob();
+  stopCam();
+  try { if (ws) ws.close(); } catch (e) {}
+  $("yieldMsg").textContent = msg;
+  $("yield").classList.remove("hidden");
+  $("tools").classList.add("hidden");
+  $("conn").textContent = "멈춤";
+  render();
+}
+
+$("start").addEventListener("click", startCamera);
+$("quit").addEventListener("click", () => {
+  const rec = job && job.recording;
+  $("askQuitMsg").innerHTML = "이 폰은 더 이상 코트를 찍지 않고, 다른 폰을 카메라로 연결할 수 있게 됩니다." +
+    (rec ? "<br><br><b>지금 녹화 중입니다.</b> 여기까지 찍은 영상은 마저 업로드됩니다. 업로드가 끝날 때까지 이 화면을 닫지 마세요." : "");
+  $("askQuit").classList.remove("hidden");
+});
+$("quitNo").addEventListener("click", () => $("askQuit").classList.add("hidden"));
+$("quitYes").addEventListener("click", () => {
+  $("askQuit").classList.add("hidden");
+  yieldTo("이 폰의 카메라 연결을 해제했습니다. 찍던 영상이 있으면 마저 업로드됩니다.");
+});
+$("again").addEventListener("click", () => location.reload());
+$("fs").addEventListener("click", lockLandscape);
+$("lens").addEventListener("click", async () => {
+  if (lenses.length < 2) return;
+  const i = lenses.findIndex((d) => d.deviceId === deviceId);
+  const next = lenses[(i + 1) % lenses.length];
+  try { await openCamera(next.deviceId); store.set("ktc-lens", deviceId); } catch (e) { recover(); }
+  report();
+});
+$("wide").addEventListener("click", async () => {
+  wide = !wide;
+  store.set("ktc-wide", wide ? "1" : "0");
+  await applyZoom();
+  updateTools();
+});
+
+// ---------------------------------------------------------------- preview snapshots for the controller
+
+const snap = document.createElement("canvas");
+snap.width = 384; snap.height = 216;
+setInterval(() => {
+  if (!cam || yielded || Date.now() > previewUntil || !ws || ws.readyState !== 1) return;
+  snap.getContext("2d").drawImage(canvas, 0, 0, snap.width, snap.height);
+  try { send({ type: "frame", data: snap.toDataURL("image/jpeg", 0.6) }); } catch (e) {}
+}, 2000);
+
+// ---------------------------------------------------------------- connection to the controller (via server)
+
+function send(obj) {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+}
+
+function connect() {
+  if (yielded) return;
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws?role=camera&court=${COURT}&k=${encodeURIComponent(KEY)}&device=${encodeURIComponent(deviceName())}`);
+  $("conn").textContent = "연결 중…";
+  ws.onopen = () => {
+    $("conn").textContent = "진행 폰과 연결됨";
+    clearInterval(pingTimer);
+    pingTimer = setInterval(() => send({ type: "ping" }), 25000);
+    report();
+  };
+  ws.onmessage = (ev) => {
+    let m;
+    try { m = JSON.parse(ev.data); } catch (e) { return; }
+    handle(m);
+  };
+  ws.onclose = () => {
+    clearInterval(pingTimer);
+    if (yielded) return;
+    $("conn").textContent = "연결 끊김 — 다시 연결 중";
+    setTimeout(connect, 2000);
+  };
+  ws.onerror = () => {};
+}
+
+function handle(m) {
+  if (m.type === "hello") {
+    const c = m.current;
+    if (!c) return;
+    const fresh = Date.now() - c.at < 3 * 3600 * 1000;
+    if (c.type === "start" && fresh && !(job && job.key === c.key) && !(lastDone && lastDone.key === c.key)) startJob(c);
+    else if (c.type === "stop" && job && job.key === c.key) stopJob();
+    else if (c.type === "cancel" && job && job.key === c.key) cancelJob();
+  } else if (m.type === "start") {
+    startJob(m);
+  } else if (m.type === "stop") {
+    if (job && job.key === m.key) stopJob();
+  } else if (m.type === "cancel") {
+    if (job && job.key === m.key) cancelJob();
+  } else if (m.type === "preview") {
+    previewUntil = Date.now() + 30000;
+  } else if (m.type === "release") {
+    yieldTo("진행 폰에서 이 카메라 연결을 해제했습니다. 찍던 영상은 마저 업로드됩니다. 이 화면은 닫아도 됩니다.");
+  } else if (m.type === "replaced") {
+    yieldTo("다른 폰(또는 이 폰의 새 탭)이 이 코트 카메라를 맡았습니다. 이 탭은 닫아도 됩니다.");
+  }
+}
+
+// ---------------------------------------------------------------- recording + upload while recording
+
+async function createSession(j) {
+  try {
+    const r = await fetch(`/api/upload-session?k=${encodeURIComponent(KEY)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: j.title, description: j.description, mime: (mime || "video/*").split(";")[0] }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.uploadUrl) throw new Error(d.error || ("HTTP " + r.status));
+    j.uploadUrl = d.uploadUrl;
+    if (j.error && j.error.startsWith("업로드 준비")) j.error = null;
+  } catch (e) {
+    j.error = "업로드 준비 실패: " + e.message;
+  }
+  report();
+}
+
+async function startJob(cmd) {
+  if (!cam || yielded) return;
+  if (job && job.key === cmd.key) return;
+  if (job && job.recording) await stopJob();
+  const j = {
+    key: cmd.key, title: cmd.title || "Kiturami Tennis", description: cmd.description || "",
+    parts: [], buffered: 0, sent: 0, recording: true, cancelled: false,
+    uploadUrl: null, videoId: null, error: null, pumping: false,
+    startedAt: Date.now(), endedAt: 0,
+  };
+  job = j;
+  lastDone = null;
+  const opts = { videoBitsPerSecond: 2_500_000, audioBitsPerSecond: 96_000 };
+  if (mime) opts.mimeType = mime;
+  try {
+    recorder = new MediaRecorder(recStream, opts);
+  } catch (e) {
+    recorder = new MediaRecorder(recStream);
+  }
+  const rec = recorder;
+  rec.ondataavailable = (ev) => {
+    if (j.cancelled || !ev.data || !ev.data.size) return;
+    j.parts.push(ev.data);
+    j.buffered += ev.data.size;
+    if (j.buffered > MAX_BUFFER && j.recording) {
+      j.error = "업로드가 너무 밀려 녹화를 멈췄습니다 (인터넷 확인)";
+      try { rec.stop(); } catch (e) {}
+    }
+    pump(j);
+  };
+  rec.onstop = () => {
+    j.recording = false;
+    j.endedAt = Date.now();
+    j.stopped = true;
+    pump(j);
+    report();
+  };
+  rec.start(2000);   // a piece of video every 2 seconds
+  report();
+  createSession(j).then(() => pump(j));
+}
+
+function stopJob() {
+  const j = job;
+  if (!j || !j.recording) return;
+  try { recorder.stop(); } catch (e) { j.recording = false; j.stopped = true; pump(j); }
+  report();
+}
+
+function cancelJob() {
+  const j = job;
+  if (!j) return;
+  j.cancelled = true;
+  try { if (j.recording) recorder.stop(); } catch (e) {}
+  j.recording = false;
+  j.parts = [];
+  j.buffered = 0;
+  if (j.uploadUrl) fetch(target(j), { method: "DELETE" }).catch(() => {});
+  job = null;
+  report();
+}
+
+// Sends the waiting video to YouTube in 8 MB pieces; the last piece carries the total size.
+async function pump(j) {
+  if (j.pumping) return;
+  j.pumping = true;
+  try {
+    while (!j.cancelled && !j.videoId) {
+      if (!j.uploadUrl) {
+        if (!j.recording && !j.stopped) return;
+        await sleep(5000);
+        await createSession(j);
+        if (!j.uploadUrl) continue;
+      }
+      const final = j.stopped === true;
+      if (!final && j.buffered < CHUNK) return;          // wait for more video
+      const size = final ? j.buffered : CHUNK;
+      const all = new Blob(j.parts);
+      const piece = all.slice(0, size);
+      const accepted = await putPiece(j, piece, final ? j.sent + j.buffered : null);
+      if (accepted < 0) { await sleep(3000); continue; }  // retry
+      const rest = new Blob(j.parts).slice(accepted);
+      j.parts = rest.size ? [rest] : [];
+      j.buffered -= accepted;
+      j.sent += accepted;
+      if (j.videoId) {
+        j.error = null;
+        lastDone = j;
+        if (job === j) job = null;
+      }
+      report();
+      if (final && j.buffered === 0 && !j.videoId) {
+        // everything sent but no answer yet: ask YouTube for the result
+        const ok = await putPiece(j, new Blob([]), j.sent);
+        if (ok < 0) await sleep(3000);
+        if (j.videoId) { lastDone = j; if (job === j) job = null; report(); }
+      }
+    }
+  } finally {
+    j.pumping = false;
+  }
+}
+
+// Where to send a piece: straight to YouTube, or through the club server if the browser blocked that.
+let viaServer = qs.get("proxy") === "1";
+function target(j) {
+  return viaServer ? `/api/put?k=${encodeURIComponent(KEY)}&u=${encodeURIComponent(j.uploadUrl)}` : j.uploadUrl;
+}
+
+async function sendPiece(j, init) {
+  try {
+    return await fetch(target(j), init);
+  } catch (e) {
+    if (viaServer || !navigator.onLine) throw e;
+    // The direct upload may be blocked by the browser: try the same piece through the server once.
+    const r = await fetch(`/api/put?k=${encodeURIComponent(KEY)}&u=${encodeURIComponent(j.uploadUrl)}`, init);
+    viaServer = true;
+    return r;
+  }
+}
+
+// Returns how many of the piece's bytes YouTube now has (-1 = failed, try again).
+async function putPiece(j, piece, total) {
+  const start = j.sent;
+  const end = start + piece.size - 1;
+  const range = piece.size ? `bytes ${start}-${end}/${total === null ? "*" : total}` : `bytes */${total}`;
+  try {
+    const r = await sendPiece(j, { method: "PUT", headers: { "Content-Range": range }, body: piece });
+    if (r.status === 200 || r.status === 201) {
+      const d = await r.json().catch(() => ({}));
+      j.videoId = d.id || "uploaded";
+      return piece.size;
+    }
+    if (r.status === 308) {
+      const got = r.headers.get("Range");      // e.g. "bytes=0-8388607"
+      if (got) {
+        const have = Number(got.split("-")[1]) + 1;
+        return Math.max(0, Math.min(piece.size, have - start));
+      }
+      return piece.size;
+    }
+    if (r.status === 404 || r.status === 410) {
+      j.error = "업로드 세션이 만료되었습니다";
+      j.uploadUrl = null;
+      return -1;
+    }
+    j.error = "업로드 오류 " + r.status + " — 다시 시도 중";
+    report();
+    return -1;
+  } catch (e) {
+    j.error = "인터넷 연결 확인 — 다시 시도 중";
+    report();
+    await syncOffset(j);
+    return -1;
+  }
+}
+
+// After a dropped connection, ask YouTube how much it already has.
+async function syncOffset(j) {
+  try {
+    const r = await sendPiece(j, { method: "PUT", headers: { "Content-Range": "bytes */*" } });
+    if (r.status !== 308) return;
+    const got = r.headers.get("Range");
+    if (!got) return;
+    const have = Number(got.split("-")[1]) + 1;
+    if (have > j.sent) {
+      const skip = Math.min(have - j.sent, j.buffered);
+      const rest = new Blob(j.parts).slice(skip);
+      j.parts = rest.size ? [rest] : [];
+      j.buffered -= skip;
+      j.sent += skip;
+    }
+  } catch (e) {}
+}
+</script>
+</body>
+</html>
